@@ -65,6 +65,29 @@ describe("cx CLI", () => {
     );
   });
 
+  test("lists split UTF-8 titles and respects the 500-line rollout limit", () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "codex-s-rollout-"));
+    try {
+      const dir = path.join(home, "sessions");
+      fs.mkdirSync(dir);
+      const message = (text) =>
+        JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: text } });
+      const line = message("🌍 hello");
+      const padding = " ".repeat(65535 - line.indexOf("🌍") - 5);
+      fs.writeFileSync(path.join(dir, "a.jsonl"), `bad\r\n${padding}${line}`);
+      fs.writeFileSync(path.join(dir, "b.jsonl"), "\n".repeat(499) + message("last allowed"));
+      fs.writeFileSync(path.join(dir, "c.jsonl"), "\n".repeat(500) + message("too late"));
+      const result = runCli(["--home", home, "list"]);
+      assert.equal(result.status, 0, result.stderr);
+      assert.match(result.stdout, /🌍 hello/);
+      assert.match(result.stdout, /last allowed/);
+      assert.match(result.stdout, /c\.jsonl/);
+      assert.doesNotMatch(result.stdout, /too late/);
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   test("groups list output by normalized catalog host", () => {
     const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), "codex-s-list-test-"));
     const catalogPath = path.join(codexHome, "sqlite", "codex-dev.db");
