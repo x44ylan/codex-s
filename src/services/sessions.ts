@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { DatabaseSync } from "node:sqlite";
 import { fail } from "../lib/errors.js";
 import { resolveCodexHome, type CodexHomeOptions } from "./config.js";
@@ -118,13 +119,41 @@ function cleanThreadName(text: string): string {
   return lines[0];
 }
 
+// Only the first 500 records participate in title discovery. Stop reading as
+// soon as the caller finds a title, even on multi-megabyte rollouts.
+function* sessionLines(filePath: string): Generator<string> {
+  const buffer = Buffer.allocUnsafe(64 * 1024);
+  const decoder = new StringDecoder("utf8");
+  const fd = fs.openSync(filePath, "r");
+  try {
+    let pending = "";
+    let remaining = 500;
+    while (remaining > 0) {
+      const size = fs.readSync(fd, buffer);
+      if (!size) {
+        yield pending + decoder.end();
+        return;
+      }
+      const chunk = decoder.write(buffer.subarray(0, size));
+      let start = 0;
+      for (let end = chunk.indexOf("\n"); end !== -1; end = chunk.indexOf("\n", start)) {
+        yield pending + chunk.slice(start, end);
+        if (--remaining === 0) return;
+        pending = "";
+        start = end + 1;
+      }
+      pending += chunk.slice(start);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 function sessionFileInfo(filePath: string): Pick<CodexSession, "id" | "title"> {
   const info = { id: sessionIdFromPath(filePath), title: "" };
 
   try {
-    const lines = fs.readFileSync(filePath, "utf8").split(/\r?\n/).slice(0, 500);
-
-    for (const line of lines) {
+    for (const line of sessionLines(filePath)) {
       if (!line.trim()) {
         continue;
       }
@@ -268,9 +297,10 @@ function scanSessionFiles(codexHome: string): CodexSession[] {
   const seen = new Set<string>();
   const files = getSessionDirs(codexHome)
     .flatMap((sessionDir) => walkJsonlFiles(sessionDir))
-    .sort((left, right) => fs.statSync(right).mtimeMs - fs.statSync(left).mtimeMs);
+    .map((filePath) => ({ filePath, mtimeMs: fs.statSync(filePath).mtimeMs }))
+    .sort((left, right) => right.mtimeMs - left.mtimeMs);
 
-  for (const filePath of files) {
+  for (const { filePath, mtimeMs } of files) {
     const info = sessionFileInfo(filePath);
 
     if (seen.has(info.id)) {
@@ -281,7 +311,7 @@ function scanSessionFiles(codexHome: string): CodexSession[] {
     sessions.push({
       id: info.id,
       title: info.title,
-      updatedAt: new Date(fs.statSync(filePath).mtimeMs).toISOString(),
+      updatedAt: new Date(mtimeMs).toISOString(),
       location: sessionLocation([filePath]),
       hostLabel: "local",
       filePaths: [filePath],
